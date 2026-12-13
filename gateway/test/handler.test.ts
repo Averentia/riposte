@@ -70,6 +70,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   clock.now = () => Date.now();
   clock.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  clock.setTimer = (ms, fn) => {
+    const id = setTimeout(fn, ms);
+    return () => clearTimeout(id);
+  };
 });
 
 const body = { model: "gemma-4-31b", messages: [{ role: "user", content: "hi" }], stream: true };
@@ -235,6 +239,7 @@ describe("non-streaming", () => {
 });
 
 describe("cold start", () => {
+  let advance: (ms: number) => void;
   function fakeClock() {
     let t = 1_000_000;
     const sleeps: number[] = [];
@@ -242,6 +247,16 @@ describe("cold start", () => {
     clock.sleep = async (ms) => {
       sleeps.push(ms);
       t += ms;
+    };
+    const timers = new Set<{ due: number; fn: () => void }>();
+    clock.setTimer = (ms, fn) => {
+      const timer = { due: t + ms, fn };
+      timers.add(timer);
+      return () => timers.delete(timer);
+    };
+    advance = (ms) => {
+      t += ms;
+      for (const timer of [...timers]) if (timer.due <= t) timer.fn();
     };
     return sleeps;
   }
@@ -255,7 +270,7 @@ describe("cold start", () => {
     expect(await res.text()).toBe(SSE[0] + SSE[1] + SSE[3]);
     await done();
     expect(calls).toHaveLength(3);
-    expect(sleeps).toEqual([2000, 2000]);
+    expect(sleeps).toEqual([2000, 4000]);
   });
 
   it("gives up with 503 upstream_unavailable after 300000 ms and records the row", async () => {
@@ -268,7 +283,7 @@ describe("cold start", () => {
       code: "upstream_unavailable",
     });
     await done();
-    expect(calls.length).toBeGreaterThan(100);
+    expect(calls.length).toBeLessThan(45);
     const rows = await usageRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: 503, completion_tokens: null });
@@ -284,7 +299,107 @@ describe("cold start", () => {
     expect(calls).toHaveLength(1);
     expect((await usageRows())[0].status).toBe(400);
   });
+  it("503s when an attempt hangs past the deadline", async () => {
+    fakeClock();
+    respond = (c) =>
+      new Promise<Response>((_, reject) => {
+        const sig = c.init.signal as AbortSignal;
+        sig.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    const pending = call(request(body));
+    await new Promise((r) => setTimeout(r, 0));
+    advance(300_000);
+    const { res, done } = await pending;
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as any).error.code).toBe("upstream_unavailable");
+    await done();
+    expect(calls).toHaveLength(1);
+    expect((await usageRows())[0]).toMatchObject({ status: 503 });
+  });
+
+  it("503s at once on an error that can never succeed", async () => {
+    fakeClock();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    respond = () => {
+      throw new TypeError("Invalid URL: nope");
+    };
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(503);
+    await done();
+    expect(calls).toHaveLength(1);
+    expect((await usageRows())[0].status).toBe(503);
+  });
+
+  it("logs and retries other fetch errors", async () => {
+    fakeClock();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let n = 0;
+    respond = () => {
+      if (n++ === 0) throw new TypeError("Network connection lost");
+      return sseResponse();
+    };
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(200);
+    await res.text();
+    await done();
+    expect(calls).toHaveLength(2);
+    expect(log).toHaveBeenCalled();
+  });
+
+  it("writes one 499 row and stops retrying when the client leaves during the wait", async () => {
+    fakeClock();
+    const ac = new AbortController();
+    respond = () => new Response("warming", { status: 503 });
+    clock.sleep = async () => ac.abort();
+    const { res, done } = await call(request(body, {}, ac.signal));
+    expect(res.status).toBe(499);
+    await done();
+    expect(calls).toHaveLength(1);
+    const rows = await usageRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe(499);
+  });
 });
+
+describe("upstream errors", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it.each([401, 403])("maps upstream %i to 502 upstream_error", async (status) => {
+    respond = () => new Response("unauthorized", { status });
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as any).error).toMatchObject({ type: "server_error", code: "upstream_error" });
+    await done();
+    expect((await usageRows())[0].status).toBe(502);
+  });
+
+  it("maps a non-JSON 500 to 502", async () => {
+    respond = () => new Response("<html>boom</html>", { status: 500 });
+    const { res } = await call(request(body));
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as any).error.code).toBe("upstream_error");
+  });
+
+  it("passes vLLM's own JSON 400 through", async () => {
+    const err = '{"error":{"message":"too long","type":"BadRequestError","code":400}}';
+    respond = () => new Response(err, { status: 400, headers: { "content-type": "application/json" } });
+    const { res } = await call(request(body));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe(err);
+  });
+});
+
+describe("stream validation", () => {
+  it.each([["true"], [1], [null], ["false"]])("rejects non-boolean stream %j", async (stream) => {
+    const { res } = await call(request({ ...body, stream }));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error.code).toBe("invalid_json");
+    expect(calls).toHaveLength(0);
+  });
+});
+
 
 describe("client disconnect", () => {
   it("aborts the upstream fetch and still writes a usage row", async () => {

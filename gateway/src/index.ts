@@ -5,11 +5,16 @@ import { createUsageTap, usageFromJson, type UsageCounts } from "./usage";
 export const clock = {
   now: (): number => Date.now(),
   sleep: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)),
+  setTimer: (ms: number, fn: () => void): (() => void) => {
+    const id = setTimeout(fn, ms);
+    return () => clearTimeout(id);
+  },
 };
 
 const MODEL_ID = "gemma-4-31b";
 const COLD_START_DEADLINE_MS = 300_000;
 const COLD_START_RETRY_MS = 2_000;
+const COLD_START_MAX_RETRY_MS = 10_000;
 const RETRYABLE = new Set([502, 503, 504]);
 const PATH = "/v1/chat/completions";
 
@@ -27,13 +32,28 @@ async function parseBody(request: Request): Promise<Body | null> {
   return null;
 }
 
+const FATAL_FETCH_ERROR = /too many subrequests|invalid url|failed to parse url|unsupported protocol/i;
+
+// Returns null once the cold-start deadline passes or the failure can never succeed.
 async function fetchUpstream(
   env: Cloudflare.Env,
   payload: string,
-  signal: AbortSignal,
+  clientSignal: AbortSignal,
   arrival: number,
 ): Promise<Response | null> {
+  let delay = COLD_START_RETRY_MS;
   for (;;) {
+    const left = COLD_START_DEADLINE_MS - (clock.now() - arrival);
+    if (left <= 0) return null;
+
+    // Modal may hold the connection while a container starts, so the
+    // deadline has to cut an attempt that never answers.
+    const attempt = new AbortController();
+    let timedOut = false;
+    const cancelTimer = clock.setTimer(left, () => {
+      timedOut = true;
+      attempt.abort();
+    });
     let res: Response | null = null;
     try {
       res = await fetch(`${env.UPSTREAM_URL}${PATH}`, {
@@ -44,17 +64,24 @@ async function fetchUpstream(
           "Modal-Secret": env.MODAL_SECRET,
         },
         body: payload,
-        signal,
+        signal: AbortSignal.any([clientSignal, attempt.signal]),
       });
     } catch (err) {
-      if (signal.aborted) throw err;
+      if (clientSignal.aborted) throw err;
+      if (timedOut) return null;
+      console.error("upstream fetch failed", err);
+      if (FATAL_FETCH_ERROR.test(String(err))) return null;
+    } finally {
+      // Headers arrived (or the attempt failed); a long stream must not be cut off.
+      cancelTimer();
     }
     if (res && !RETRYABLE.has(res.status)) return res;
     // Unread bodies hold the connection open.
     await res?.body?.cancel().catch(() => {});
     if (clock.now() - arrival >= COLD_START_DEADLINE_MS) return null;
-    await clock.sleep(COLD_START_RETRY_MS);
-    if (signal.aborted) throw signal.reason;
+    await clock.sleep(delay);
+    delay = Math.min(delay * 2, COLD_START_MAX_RETRY_MS);
+    if (clientSignal.aborted) throw clientSignal.reason;
   }
 }
 
@@ -118,6 +145,10 @@ async function chatCompletions(
     );
   }
 
+  // vLLM coerces "true" or 1 to a stream, which would skip usage injection.
+  if (body.stream !== undefined && typeof body.stream !== "boolean") {
+    return openAIError(400, "invalid_request_error", "invalid_json", "stream must be a boolean.");
+  }
   const streaming = body.stream === true;
   const options = body.stream_options;
   const clientWantsUsage =
@@ -165,11 +196,19 @@ async function chatCompletions(
   }
 
   const text = await upstream.text();
-  let counts: UsageCounts | null = null;
+  let parsed: unknown;
   try {
-    counts = usageFromJson(JSON.parse(text));
+    parsed = JSON.parse(text);
   } catch {
-    // non-JSON upstream error page: row carries status and timing only
+    parsed = undefined;
+  }
+  const counts = parsed === undefined ? null : usageFromJson(parsed);
+  const authFailure = upstream.status === 401 || upstream.status === 403;
+  const notOpenAIShaped = !upstream.ok && (parsed === null || typeof parsed !== "object");
+  if (authFailure || notOpenAIShaped) {
+    console.error("upstream error", upstream.status, text.slice(0, 200));
+    record(502, counts);
+    return openAIError(502, "server_error", "upstream_error", "The model server returned an error.");
   }
   record(upstream.status, counts);
   return new Response(text, { status: upstream.status, headers });

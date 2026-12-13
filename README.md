@@ -44,7 +44,13 @@ BASE_URL = "https://inference.averentia.ai/v1"
 client = openai.AsyncOpenAI(  # one per process; pip install h2 for HTTP/2
     base_url=BASE_URL,
     api_key=os.environ["RIPOSTE_API_KEY"],
-    http_client=openai.DefaultAsyncHttpxClient(http2=True),
+    http_client=openai.DefaultAsyncHttpxClient(
+        http2=True,
+        limits=type(openai.DEFAULT_CONNECTION_LIMITS)(
+            max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0
+        ),
+        timeout=type(openai.DEFAULT_TIMEOUT)(60.0, connect=3.0),
+    ),
 )
 llm = lk_openai.LLM(
     model="gemma-4-31b",
@@ -80,7 +86,7 @@ modal secret create hf-token HF_TOKEN=<your-hf-token>
 modal deploy server/serve.py
 
 # 2. Create the database and apply the schema.
-cd gateway && npm ci
+cd gateway && npx -y npm@11 ci   # npm 10 (Node 22's default) crashes on this lockfile
 npx wrangler d1 create riposte           # copy database_id into wrangler.toml
 npx wrangler d1 migrations apply riposte --remote
 
@@ -89,7 +95,9 @@ modal workspace proxy-tokens create --name riposte-gateway --json
 npx wrangler secret put MODAL_KEY
 npx wrangler secret put MODAL_SECRET
 
-# 4. Set UPSTREAM_URL in gateway/wrangler.toml to the Modal URL, then deploy.
+# 4. Set UPSTREAM_URL in gateway/wrangler.toml to the exact URL `modal deploy` printed
+#    (https://<workspace>--riposte-serve.<region>.modal.run), then deploy.
+#    A wrong URL surfaces as 503 upstream_unavailable and errors in `npx wrangler tail`.
 npx wrangler deploy
 
 # 5. Issue a key.
@@ -102,7 +110,7 @@ Operations (key admin, usage, always-on mode, regions, token rotation) are in
 ## Development
 
 ```bash
-cd gateway && npm ci && npx tsc --noEmit && npx vitest run
+cd gateway && npx -y npm@11 ci && npx tsc --noEmit && npx vitest run
 cd .. && uv run pytest
 ```
 

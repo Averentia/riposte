@@ -75,7 +75,7 @@ modal workspace proxy-tokens allow <wk-id> main
 
 | Setting | Where | Notes |
 | --- | --- | --- |
-| `UPSTREAM_URL` | `gateway/wrangler.toml` `[vars]` | `https://<workspace>--riposte-serve.<region>.modal.run` |
+| `UPSTREAM_URL` | `gateway/wrangler.toml` `[vars]` | Copy the exact URL `modal deploy` prints (`https://<workspace>--riposte-serve.<region>.modal.run`); a wrong one gives 503 `upstream_unavailable` and errors in `npx wrangler tail` |
 | `MODAL_KEY`, `MODAL_SECRET` | Worker secrets | Never commit them |
 | Rate limit | `gateway/wrangler.toml` `[[ratelimits]]` | 60 requests per 60 seconds per key |
 | Cold-start hold | `gateway/src/index.ts` | 5 minutes, then 503 `upstream_unavailable` |

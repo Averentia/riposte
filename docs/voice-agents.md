@@ -55,6 +55,7 @@ your `openai` version uses internally, so the same code works across `openai` 1.
 ## LiveKit Agents
 
 ```python
+# Continues the shared client snippet above (uses BASE_URL, client, os).
 from livekit.plugins import openai as lk_openai
 
 llm = lk_openai.LLM(

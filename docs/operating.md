@@ -61,8 +61,10 @@ no preference.
 Measured cold start (one H100, `us-east`, December 2026): about 8 minutes on the very first
 request, which downloads ~59 GB of weights into the `riposte-hf-cache` volume; about 3.5 minutes
 afterwards (container start, weight load from the volume, CUDA graph capture). Requests that
-wait longer than 150 s are answered by Modal with a `303` to a result URL; the gateway's
-`fetch` follows it on the same origin with the proxy-auth headers and returns the completion.
+wait longer than 150 s are answered by Modal with a `303` to a result URL, but the gateway
+never gets that far: Cloudflare times out the Worker's request to Modal at about 125 s with a
+`524`. The gateway treats `522`/`524` as cold-start responses and retries, so a cold request
+still completes within the 300 s window once the model is up.
 
 ## Rotating the Modal proxy token
 

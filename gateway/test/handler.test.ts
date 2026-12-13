@@ -335,6 +335,28 @@ describe("cold start", () => {
     expect(sleeps).toEqual([2000, 4000]);
   });
 
+  it.each([524, 522])("retries Cloudflare's %i origin timeout", async (status) => {
+    fakeClock();
+    let n = 0;
+    respond = () =>
+      n++ < 1 ? new Response(`error code: ${status}`, { status }) : sseResponse();
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(SSE[0] + SSE[1] + SSE[3]);
+    await done();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("503s when Cloudflare keeps answering 524 until the deadline", async () => {
+    fakeClock();
+    respond = () => new Response("error code: 524", { status: 524 });
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as any).error).toMatchObject({ code: "upstream_unavailable" });
+    await done();
+    expect((await usageRows())[0]).toMatchObject({ status: 503 });
+  });
+
   it("gives up with 503 upstream_unavailable after 300000 ms and records the row", async () => {
     fakeClock();
     respond = () => new Response("warming", { status: 502 });

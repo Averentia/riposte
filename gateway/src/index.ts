@@ -16,7 +16,8 @@ const MODELS_CREATED = 1_780_000_000;
 const COLD_START_DEADLINE_MS = 300_000;
 const COLD_START_RETRY_MS = 2_000;
 const COLD_START_MAX_RETRY_MS = 10_000;
-const RETRYABLE = new Set([502, 503, 504]);
+// 522/524: Cloudflare's ~125 s subrequest timeout fires before Modal's 150 s redirect during a cold start.
+const RETRYABLE = new Set([502, 503, 504, 522, 524]);
 const PATH = "/v1/chat/completions";
 
 type Body = Record<string, unknown> & { messages: unknown[] };

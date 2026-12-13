@@ -114,7 +114,8 @@ export function createUsageTap(opts: { forwardUsageChunk: boolean; now: () => nu
     },
     flush(controller) {
       if (pending.length > 0) {
-        controller.enqueue(pending);
+        const isUsageChunk = inspect(new TextDecoder("latin1").decode(pending));
+        if (!(isUsageChunk && !opts.forwardUsageChunk)) controller.enqueue(pending);
         pending = new Uint8Array(0);
       }
       settle();

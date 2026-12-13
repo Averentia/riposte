@@ -92,6 +92,60 @@ describe("createUsageTap", () => {
     expect(result.firstTokenAt).toBe(7);
   });
 
+  it("handles several events in one chunk", async () => {
+    for (const forward of [true, false]) {
+      const { out, result } = await run([content("a") + content("b") + usageEvent + DONE], forward);
+      expect(out).toBe(forward ? content("a") + content("b") + usageEvent + DONE : content("a") + content("b") + DONE);
+      expect(result.completionTokens).toBe(20);
+    }
+  });
+
+  it("handles CRLF framing", async () => {
+    const crlf = (s: string) => s.replace(/\n/g, "\r\n");
+    const parts = [crlf(content("a")), crlf(usageEvent), crlf(DONE)];
+    const { out, result } = await run(parts, false, () => 5);
+    expect(out).toBe(crlf(content("a") + DONE));
+    expect(result.promptTokens).toBe(1500);
+    expect(result.firstTokenAt).toBe(5);
+  });
+
+  it("parses data: without a space", async () => {
+    const ev = usageEvent.replace("data: ", "data:");
+    const { out, result } = await run([ev, DONE], false);
+    expect(out).toBe(DONE);
+    expect(result.completionTokens).toBe(20);
+  });
+
+  it("handles a split inside the blank-line terminator", async () => {
+    const ev = content("a");
+    const { out, result } = await run([ev.slice(0, -1), "\n" + usageEvent.slice(0, -1), "\n" + DONE], false);
+    expect(out).toBe(ev + DONE);
+    expect(result.completionTokens).toBe(20);
+  });
+
+  it("inspects and drops an unterminated usage tail", async () => {
+    const tail = usageEvent.slice(0, -2);
+    const dropped = await run([content("a"), tail], false);
+    expect(dropped.out).toBe(content("a"));
+    expect(dropped.result.completionTokens).toBe(20);
+    const kept = await run([content("a"), tail], true);
+    expect(kept.out).toBe(content("a") + tail);
+    expect(kept.result.completionTokens).toBe(20);
+  });
+
+  it("resolves when the writable side is aborted", async () => {
+    const tap = createUsageTap({ forwardUsageChunk: true, now: () => 9 });
+    const writer = tap.stream.writable.getWriter();
+    const reader = tap.stream.readable.getReader();
+    void writer.write(enc.encode(content("Hi"))).catch(() => {});
+    await reader.read();
+    await writer.abort(new Error("upstream")).catch(() => {});
+    reader.read().catch(() => {});
+    const result = await tap.result;
+    expect(result.completionTokens).toBeNull();
+    expect(result.firstTokenAt).toBe(9);
+  });
+
   it("resolves on cancel with whatever was seen", async () => {
     const tap = createUsageTap({ forwardUsageChunk: true, now: () => 42 });
     const writer = tap.stream.writable.getWriter();

@@ -58,7 +58,11 @@ RIPOSTE_REGION=us-east modal deploy server/serve.py
 Pick a region close to your gateway users' voice infrastructure. Unset the variable for
 no preference.
 
-Measured cold start: _to be filled at deploy_
+Measured cold start (one H100, `us-east`, December 2026): about 8 minutes on the very first
+request, which downloads ~59 GB of weights into the `riposte-hf-cache` volume; about 3.5 minutes
+afterwards (container start, weight load from the volume, CUDA graph capture). Requests that
+wait longer than 150 s are answered by Modal with a `303` to a result URL; the gateway's
+`fetch` follows it on the same origin with the proxy-auth headers and returns the completion.
 
 ## Rotating the Modal proxy token
 

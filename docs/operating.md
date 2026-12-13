@@ -95,4 +95,8 @@ modal workspace proxy-tokens allow <wk-id> main
 
 ## Review log
 
-_filled before publication_
+Every change was reviewed by a fresh agent that had not seen how it was written:
+one task review per component (gateway key handling, usage tap, request handler, admin CLI,
+Modal server, benchmark, docs/CI), with fix rounds until each came back clean, then a
+whole-repository review and a re-review of its fixes. The last review found no critical or
+important issues.

@@ -5,3 +5,7 @@ node_modules/
 __pycache__/
 .venv/
 *.pyc
+
+# Private planning notes, never published
+docs/superpowers/
+.superpowers/

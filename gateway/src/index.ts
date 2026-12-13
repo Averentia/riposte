@@ -1,5 +1,204 @@
+import { openAIError } from "./errors";
+import { lookupKey, parseBearer } from "./keys";
+import { createUsageTap, usageFromJson, type UsageCounts } from "./usage";
+
+export const clock = {
+  now: (): number => Date.now(),
+  sleep: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)),
+};
+
+const MODEL_ID = "gemma-4-31b";
+const COLD_START_DEADLINE_MS = 300_000;
+const COLD_START_RETRY_MS = 2_000;
+const RETRYABLE = new Set([502, 503, 504]);
+const PATH = "/v1/chat/completions";
+
+type Body = Record<string, unknown> & { messages: unknown[] };
+
+async function parseBody(request: Request): Promise<Body | null> {
+  try {
+    const body: unknown = await request.json();
+    if (body && typeof body === "object" && Array.isArray((body as Body).messages)) {
+      return body as Body;
+    }
+  } catch {
+    // fall through to the caller's 400
+  }
+  return null;
+}
+
+async function fetchUpstream(
+  env: Cloudflare.Env,
+  payload: string,
+  signal: AbortSignal,
+  arrival: number,
+): Promise<Response | null> {
+  for (;;) {
+    let res: Response | null = null;
+    try {
+      res = await fetch(`${env.UPSTREAM_URL}${PATH}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Modal-Key": env.MODAL_KEY,
+          "Modal-Secret": env.MODAL_SECRET,
+        },
+        body: payload,
+        signal,
+      });
+    } catch (err) {
+      if (signal.aborted) throw err;
+    }
+    if (res && !RETRYABLE.has(res.status)) return res;
+    // Unread bodies hold the connection open.
+    await res?.body?.cancel().catch(() => {});
+    if (clock.now() - arrival >= COLD_START_DEADLINE_MS) return null;
+    await clock.sleep(COLD_START_RETRY_MS);
+    if (signal.aborted) throw signal.reason;
+  }
+}
+
+function recordUsage(
+  env: Cloudflare.Env,
+  row: {
+    keyId: string;
+    arrival: number;
+    status: number;
+    requestedModel: unknown;
+    counts: UsageCounts | null;
+  },
+): Promise<void> {
+  const { counts } = row;
+  const end = clock.now();
+  const model = counts?.model ?? (typeof row.requestedModel === "string" ? row.requestedModel : null);
+  return env.DB.prepare(
+    `INSERT INTO usage (key_id, ts, model, path, status, prompt_tokens, cached_tokens,
+       completion_tokens, ttft_ms, total_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      row.keyId,
+      new Date(row.arrival).toISOString(),
+      model,
+      PATH,
+      row.status,
+      counts?.promptTokens ?? null,
+      counts?.cachedTokens ?? null,
+      counts?.completionTokens ?? null,
+      counts?.firstTokenAt != null ? counts.firstTokenAt - row.arrival : null,
+      end - row.arrival,
+    )
+    .run()
+    .then(
+      () => undefined,
+      (err) => console.error("usage insert failed", err),
+    );
+}
+
+async function chatCompletions(
+  request: Request,
+  env: Cloudflare.Env,
+  ctx: ExecutionContext,
+  arrival: number,
+  keyId: string,
+): Promise<Response> {
+  const { success } = await env.RATE_LIMITER.limit({ key: keyId });
+  if (!success) {
+    return openAIError(429, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded.", {
+      "Retry-After": "60",
+    });
+  }
+
+  const body = await parseBody(request);
+  if (!body) {
+    return openAIError(
+      400,
+      "invalid_request_error",
+      "invalid_json",
+      "Request body must be JSON with a messages array.",
+    );
+  }
+
+  const streaming = body.stream === true;
+  const options = body.stream_options;
+  const clientWantsUsage =
+    !!options && typeof options === "object" && (options as Record<string, unknown>).include_usage === true;
+  const injectUsage = streaming && !clientWantsUsage;
+  if (injectUsage) {
+    body.stream_options = {
+      ...(options && typeof options === "object" ? options : {}),
+      include_usage: true,
+    };
+  }
+
+  const record = (status: number, counts: UsageCounts | null) =>
+    ctx.waitUntil(
+      recordUsage(env, { keyId, arrival, status, requestedModel: body.model, counts }),
+    );
+
+  let upstream: Response | null;
+  try {
+    upstream = await fetchUpstream(env, JSON.stringify(body), request.signal, arrival);
+  } catch (err) {
+    // Client hung up before the upstream answered; 499 follows nginx's convention.
+    if (request.signal.aborted) {
+      record(499, null);
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
+
+  if (!upstream) {
+    record(503, null);
+    return openAIError(503, "server_error", "upstream_unavailable", "The model server is unavailable.");
+  }
+
+  const headers = new Headers();
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) headers.set("Content-Type", contentType);
+
+  if (streaming && upstream.ok && upstream.body) {
+    const tap = createUsageTap({ forwardUsageChunk: !injectUsage, now: clock.now });
+    headers.set("Cache-Control", "no-cache");
+    upstream.body.pipeTo(tap.stream.writable).catch(() => {});
+    ctx.waitUntil(tap.result.then((counts) => record(upstream.status, counts)));
+    return new Response(tap.stream.readable, { status: upstream.status, headers });
+  }
+
+  const text = await upstream.text();
+  let counts: UsageCounts | null = null;
+  try {
+    counts = usageFromJson(JSON.parse(text));
+  } catch {
+    // non-JSON upstream error page: row carries status and timing only
+  }
+  record(upstream.status, counts);
+  return new Response(text, { status: upstream.status, headers });
+}
+
 export default {
-  async fetch(): Promise<Response> {
-    return new Response("not implemented", { status: 501 });
+  async fetch(request, env, ctx): Promise<Response> {
+    const arrival = clock.now();
+    const { pathname } = new URL(request.url);
+
+    if (request.method === "GET" && pathname === "/health") return Response.json({ ok: true });
+
+    const known =
+      (request.method === "GET" && pathname === "/v1/models") ||
+      (request.method === "POST" && pathname === PATH);
+    if (!known) return openAIError(404, "invalid_request_error", "not_found", "Not found.");
+
+    const token = parseBearer(request.headers.get("Authorization"));
+    const key = token ? await lookupKey(env.DB, token) : null;
+    if (!key) {
+      return openAIError(401, "invalid_request_error", "invalid_api_key", "Invalid API key.");
+    }
+
+    if (pathname === "/v1/models") {
+      return Response.json({
+        object: "list",
+        data: [{ id: MODEL_ID, object: "model", owned_by: "riposte" }],
+      });
+    }
+    return chatCompletions(request, env, ctx, arrival, key.id);
   },
 } satisfies ExportedHandler<Cloudflare.Env>;

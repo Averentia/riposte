@@ -1,0 +1,317 @@
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import worker, { clock } from "../src/index";
+import { hashKey } from "../src/keys";
+
+const KEY = `rpst_${"0123456789abcdef".repeat(3)}`;
+const REVOKED = `rpst_${"fedcba9876543210".repeat(3)}`;
+const KEY_ID = "key_aaaaaaaaaaaa";
+const UPSTREAM = `${env.UPSTREAM_URL}/v1/chat/completions`;
+const enc = new TextEncoder();
+
+const contentEvent = (text: string) =>
+  `data: ${JSON.stringify({ model: "gemma-4-31b", choices: [{ delta: { content: text } }] })}\n\n`;
+const usageEvent = `data: ${JSON.stringify({
+  model: "gemma-4-31b",
+  choices: [],
+  usage: { prompt_tokens: 1500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 1400 } },
+})}\n\n`;
+const SSE = [contentEvent("Hel"), contentEvent("lo"), usageEvent, "data: [DONE]\n\n"];
+const sseResponse = () =>
+  new Response(SSE.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+
+type Call = { url: string; init: RequestInit };
+let calls: Call[];
+let respond: (call: Call) => Response | Promise<Response>;
+
+function request(body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) {
+  return new Request("https://gw.test/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+    signal,
+  });
+}
+
+async function call(req: Request, limiter?: RateLimit) {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(req as Request<unknown, IncomingRequestCfProperties>, { ...env, RATE_LIMITER: limiter ?? allow } as Cloudflare.Env, ctx);
+  return { res, done: () => waitOnExecutionContext(ctx) };
+}
+
+const allow = { limit: async () => ({ success: true }) } as unknown as RateLimit;
+const deny = { limit: async () => ({ success: false }) } as unknown as RateLimit;
+
+async function usageRows() {
+  return (await env.DB.prepare("SELECT * FROM usage").all<Record<string, unknown>>()).results;
+}
+
+beforeEach(async () => {
+  calls = [];
+  respond = () => sseResponse();
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const c = { url: String(input instanceof Request ? input.url : input), init: init ?? {} };
+    calls.push(c);
+    return respond(c);
+  });
+  await env.DB.prepare("DELETE FROM keys").run();
+  await env.DB.prepare("DELETE FROM usage").run();
+  const insert = env.DB.prepare(
+    "INSERT INTO keys (id, name, key_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?)",
+  );
+  await insert.bind(KEY_ID, "acme", await hashKey(KEY), "2026-12-13T00:00:00.000Z", null).run();
+  await insert
+    .bind("key_bbbbbbbbbbbb", "old", await hashKey(REVOKED), "2026-12-13T00:00:00.000Z", "2026-12-13T01:00:00.000Z")
+    .run();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  clock.now = () => Date.now();
+  clock.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+});
+
+const body = { model: "gemma-4-31b", messages: [{ role: "user", content: "hi" }], stream: true };
+
+describe("routes", () => {
+  it("serves /health without auth or upstream", async () => {
+    const { res } = await call(new Request("https://gw.test/health"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("lists the model for an authenticated caller without upstream", async () => {
+    const { res } = await call(
+      new Request("https://gw.test/v1/models", { headers: { Authorization: `Bearer ${KEY}` } }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      object: "list",
+      data: [{ id: "gemma-4-31b", object: "model", owned_by: "riposte" }],
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("requires auth for /v1/models", async () => {
+    const { res } = await call(new Request("https://gw.test/v1/models"));
+    expect(res.status).toBe(401);
+  });
+
+  it("returns an OpenAI-shaped 404 elsewhere", async () => {
+    const { res } = await call(new Request("https://gw.test/v1/embeddings", { method: "POST" }));
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as any).error.code).toBe("not_found");
+  });
+});
+
+describe("auth", () => {
+  it.each([
+    ["missing header", undefined],
+    ["empty", ""],
+    ["scheme only", "Bearer"],
+    ["wrong scheme", `Basic ${KEY}`],
+    ["short token", "Bearer rpst_xyz"],
+    ["foreign key", "Bearer sk-abc"],
+    ["unknown key", `Bearer rpst_${"1".repeat(48)}`],
+    ["revoked key", `Bearer ${REVOKED}`],
+  ])("rejects %s with 401 and no upstream call", async (_n, header) => {
+    const req = request(body);
+    req.headers.delete("Authorization");
+    if (header !== undefined) req.headers.set("Authorization", header);
+    const { res } = await call(req);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({
+      error: { message: expect.any(String), type: "invalid_request_error", code: "invalid_api_key" },
+    });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("rate limit and validation", () => {
+  it("429s with Retry-After and no upstream call, keyed by key id", async () => {
+    const limit = vi.fn(async () => ({ success: false }));
+    const { res } = await call(request(body), { limit } as unknown as RateLimit);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    expect(((await res.json()) as any).error).toMatchObject({
+      type: "rate_limit_error",
+      code: "rate_limit_exceeded",
+    });
+    expect(limit).toHaveBeenCalledWith({ key: KEY_ID });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["not json", "not json"],
+    ["no messages", { model: "gemma-4-31b" }],
+    ["messages not array", { messages: "hi" }],
+    ["json null", "null"],
+  ])("400s on %s with no upstream call", async (_n, b) => {
+    const { res } = await call(request(b));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toMatchObject({
+      type: "invalid_request_error",
+      code: "invalid_json",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("does not spend rate limit on unauthenticated requests", async () => {
+    const limit = vi.fn(async () => ({ success: true }));
+    const req = request(body);
+    req.headers.delete("Authorization");
+    await call(req, { limit } as unknown as RateLimit);
+    expect(limit).not.toHaveBeenCalled();
+  });
+});
+
+describe("streaming", () => {
+  it("injects include_usage, authenticates upstream, strips the usage event, records usage", async () => {
+    const { res, done } = await call(request({ ...body, stream_options: { foo: 1 } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(await res.text()).toBe(SSE[0] + SSE[1] + SSE[3]);
+    await done();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(UPSTREAM);
+    const headers = new Headers(calls[0].init.headers);
+    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("modal-key")).toBe("wk-test");
+    expect(headers.get("modal-secret")).toBe("ws-test");
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(JSON.parse(calls[0].init.body as string)).toMatchObject({
+      stream: true,
+      stream_options: { foo: 1, include_usage: true },
+    });
+
+    const rows = await usageRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      key_id: KEY_ID,
+      model: "gemma-4-31b",
+      path: "/v1/chat/completions",
+      status: 200,
+      prompt_tokens: 1500,
+      cached_tokens: 1400,
+      completion_tokens: 20,
+    });
+    expect(rows[0].ttft_ms).not.toBeNull();
+    expect(rows[0].ts).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  });
+
+  it("forwards the usage event when the client asked for it", async () => {
+    const { res, done } = await call(request({ ...body, stream_options: { include_usage: true } }));
+    expect(await res.text()).toBe(SSE.join(""));
+    await done();
+    expect(JSON.parse(calls[0].init.body as string).stream_options).toEqual({ include_usage: true });
+    expect((await usageRows())[0].completion_tokens).toBe(20);
+  });
+});
+
+describe("non-streaming", () => {
+  it("passes the JSON through unchanged and records usage from it", async () => {
+    const upstreamJson = JSON.stringify({
+      model: "gemma-4-31b",
+      choices: [{ message: { role: "assistant", content: "hi" } }],
+      usage: { prompt_tokens: 10, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 4 } },
+    });
+    respond = () => new Response(upstreamJson, { headers: { "content-type": "application/json" } });
+    const { res, done } = await call(request({ ...body, stream: false }));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(upstreamJson);
+    await done();
+    expect(JSON.parse(calls[0].init.body as string).stream_options).toBeUndefined();
+    expect((await usageRows())[0]).toMatchObject({
+      status: 200,
+      prompt_tokens: 10,
+      cached_tokens: 4,
+      completion_tokens: 3,
+      ttft_ms: null,
+    });
+  });
+});
+
+describe("cold start", () => {
+  function fakeClock() {
+    let t = 1_000_000;
+    const sleeps: number[] = [];
+    clock.now = () => t;
+    clock.sleep = async (ms) => {
+      sleeps.push(ms);
+      t += ms;
+    };
+    return sleeps;
+  }
+
+  it("retries 503s every 2000 ms until the upstream answers", async () => {
+    const sleeps = fakeClock();
+    let n = 0;
+    respond = () => (n++ < 2 ? new Response("warming", { status: 503 }) : sseResponse());
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(SSE[0] + SSE[1] + SSE[3]);
+    await done();
+    expect(calls).toHaveLength(3);
+    expect(sleeps).toEqual([2000, 2000]);
+  });
+
+  it("gives up with 503 upstream_unavailable after 300000 ms and records the row", async () => {
+    fakeClock();
+    respond = () => new Response("warming", { status: 502 });
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as any).error).toMatchObject({
+      type: "server_error",
+      code: "upstream_unavailable",
+    });
+    await done();
+    expect(calls.length).toBeGreaterThan(100);
+    const rows = await usageRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 503, completion_tokens: null });
+    expect(rows[0].total_ms as number).toBeGreaterThanOrEqual(300000);
+  });
+
+  it("does not retry other upstream errors", async () => {
+    respond = () => new Response('{"error":"bad"}', { status: 400, headers: { "content-type": "application/json" } });
+    const { res, done } = await call(request(body));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('{"error":"bad"}');
+    await done();
+    expect(calls).toHaveLength(1);
+    expect((await usageRows())[0].status).toBe(400);
+  });
+});
+
+describe("client disconnect", () => {
+  it("aborts the upstream fetch and still writes a usage row", async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    respond = (c) => {
+      upstreamSignal = c.init.signal as AbortSignal;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(enc.encode(contentEvent("Hel")));
+          upstreamSignal!.addEventListener("abort", () => controller.error(new Error("aborted")));
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    };
+    const ac = new AbortController();
+    const { res, done } = await call(request(body, {}, ac.signal));
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe(contentEvent("Hel"));
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    await done();
+
+    expect(upstreamSignal!.aborted).toBe(true);
+    const rows = await usageRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ key_id: KEY_ID, completion_tokens: null });
+    expect(rows[0].ttft_ms).not.toBeNull();
+  });
+});

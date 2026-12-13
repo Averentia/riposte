@@ -43,3 +43,33 @@ def test_run_raises_with_stderr(monkeypatch):
     monkeypatch.setattr(d1.subprocess, "run", fake)
     with pytest.raises(RuntimeError, match="boom"):
         d1.run("SELECT 1")
+
+
+@pytest.mark.parametrize("stdout", [
+    json.dumps({"error": {"text": "bad"}}),
+    json.dumps([{"success": False, "results": []}]),
+    "Proxy environment variables detected\n[]",
+    json.dumps("str"),
+])
+def test_run_rejects_bad_json_output(monkeypatch, stdout):
+    fake, _ = _fake(0, stdout)
+    monkeypatch.setattr(d1.subprocess, "run", fake)
+    with pytest.raises(RuntimeError):
+        d1.run("SELECT 1")
+
+
+@pytest.mark.parametrize("exc", [FileNotFoundError("npx"), subprocess.TimeoutExpired("npx", 120)])
+def test_run_wraps_spawn_failures(monkeypatch, exc):
+    def boom(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(d1.subprocess, "run", boom)
+    with pytest.raises(RuntimeError):
+        d1.run("SELECT 1")
+
+
+def test_run_passes_timeout(monkeypatch):
+    fake, calls = _fake(0, "[]")
+    monkeypatch.setattr(d1.subprocess, "run", fake)
+    d1.run("SELECT 1")
+    assert calls[0][1]["timeout"] > 0

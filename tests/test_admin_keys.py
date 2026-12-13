@@ -42,7 +42,12 @@ def test_revoke_rejects_malformed_id(monkeypatch):
 
 def test_create_never_puts_raw_key_in_sql(monkeypatch, capsys):
     sent: list[str] = []
-    monkeypatch.setattr(cli.d1, "run", lambda sql, **k: sent.append(sql) or [])
+
+    def fake_run(sql, **k):
+        sent.append(sql)
+        return [{"id": re.search(r"key_[0-9a-f]{12}", sql).group(0)}]
+
+    monkeypatch.setattr(cli.d1, "run", fake_run)
     cli.main(["create", "--name", "Acme"])
     out = capsys.readouterr().out
     raw = re.search(r"rpst_[0-9a-f]{48}", out).group(0)
@@ -61,3 +66,10 @@ def test_median_ttft_in_usage(monkeypatch, capsys):
     line = [ln for ln in capsys.readouterr().out.splitlines() if "key_a" in ln][0]
     assert line.split()[-1] == "200"
     assert "4" in line.split()
+
+
+def test_create_prints_no_key_when_insert_returns_nothing(monkeypatch, capsys):
+    monkeypatch.setattr(cli.d1, "run", lambda sql, **k: [])
+    with pytest.raises(SystemExit):
+        cli.main(["create", "--name", "Acme"])
+    assert "rpst_" not in capsys.readouterr().out

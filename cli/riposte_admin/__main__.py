@@ -16,10 +16,12 @@ def _now() -> str:
 def _create(args: argparse.Namespace) -> None:
     name = keys.validate_name(args.name)
     raw, key_id = keys.new_key(), keys.new_key_id()
-    d1.run(
+    rows = d1.run(
         "INSERT INTO keys (id, name, key_hash, created_at) VALUES "
-        f"('{key_id}', '{name}', '{keys.hash_key(raw)}', '{_now()}')"
+        f"('{key_id}', '{name}', '{keys.hash_key(raw)}', '{_now()}') RETURNING id"
     )
+    if [r.get("id") for r in rows] != [key_id]:
+        sys.exit("error: key was not stored; nothing issued")
     print(f"id:  {key_id}\nkey: {raw}\nStore this key now; it cannot be shown again.")
 
 

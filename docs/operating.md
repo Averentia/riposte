@@ -66,6 +66,16 @@ never gets that far: Cloudflare times out the Worker's request to Modal at about
 `524`. The gateway treats `522`/`524` as cold-start responses and retries, so a cold request
 still completes within the 300 s window once the model is up.
 
+Two consequences to know about:
+
+- The very first request after a fresh deploy (or after the weights volume is cleared) takes
+  about 8 minutes, longer than the 300 s window, so it ends in `503 upstream_unavailable`. Send
+  one request after deploying and let it fail; the GPU keeps loading, and later requests work.
+- Cloudflare's 524 looks the same whether the GPU is still starting or a warm GPU is taking more
+  than ~125 s to finish a non-streaming response. In the second case the gateway re-sends the
+  request (at most about three attempts in 300 s), so very long non-streaming generations can run
+  more than once before ending in 503. Stream long generations; voice agents already do.
+
 ## Rotating the Modal proxy token
 
 The gateway authenticates to the model server with a Modal proxy token. To rotate:

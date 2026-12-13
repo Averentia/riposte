@@ -3,7 +3,7 @@ name = "riposte"
 version = "0.1.0"
 description = "OpenAI-compatible LLM gateway for real-time voice agents"
 requires-python = ">=3.12"
-dependencies = ["openai", "httpx[http2]"]
+dependencies = ["openai", "h2"]
 
 [dependency-groups]
 dev = ["pytest"]

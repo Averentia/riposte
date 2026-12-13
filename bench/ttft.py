@@ -7,10 +7,10 @@ import asyncio
 import json
 import os
 import statistics
+import sys
 import time
 from dataclasses import dataclass
 
-import httpx
 import openai
 
 CALLER_LINES = [
@@ -68,12 +68,13 @@ def synthetic_prompt() -> str:
 def build_client(base_url: str, api_key: str, baseline: bool) -> openai.AsyncOpenAI:
     if baseline:
         return openai.AsyncOpenAI(base_url=base_url, api_key=api_key)
+    # openai 3.x runs on httpx2, so take the types from the SDK rather than importing httpx.
+    Limits = type(openai.DEFAULT_CONNECTION_LIMITS)
+    Timeout = type(openai.DEFAULT_TIMEOUT)
     http_client = openai.DefaultAsyncHttpxClient(
         http2=True,
-        limits=httpx.Limits(
-            max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0
-        ),
-        timeout=httpx.Timeout(60.0, connect=3.0),
+        limits=Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0),
+        timeout=Timeout(60.0, connect=3.0),
     )
     return openai.AsyncOpenAI(base_url=base_url, api_key=api_key, http_client=http_client)
 
@@ -122,38 +123,50 @@ async def run_turn(
         cached_tokens=getattr(details, "cached_tokens", None),
         protocol=protocol,
     )
-    reply: dict = {"role": "assistant", "content": "".join(text) or None}
+    reply: dict = {"role": "assistant", "content": "".join(text)}
     if calls:
         reply["tool_calls"] = [calls[i] for i in sorted(calls)]
     return result, reply
 
 
 async def run(args: argparse.Namespace) -> list[TurnResult]:
-    system = open(args.prompt).read() if args.prompt else synthetic_prompt()
-    tools = json.load(open(args.tools)) if args.tools else None
+    system = _read(args.prompt) if args.prompt else synthetic_prompt()
+    tools = json.loads(_read(args.tools)) if args.tools else None
     client = build_client(args.base_url, os.environ["RIPOSTE_API_KEY"], args.baseline)
     messages: list[dict] = [{"role": "system", "content": system}]
-
-    if not args.baseline:
-        warm = {"model": args.model, "messages": messages + [{"role": "user", "content": "Hello."}],
-                "max_tokens": 1}
-        if tools:
-            warm["tools"] = tools
-        await client.chat.completions.create(**warm)
-
     results = []
-    for n in range(1, args.turns + 1):
-        if n > 1:
-            await asyncio.sleep(args.gap)
-        messages.append({"role": "user", "content": CALLER_LINES[(n - 1) % len(CALLER_LINES)]})
-        result, reply = await run_turn(client, args.model, messages, tools, n)
-        results.append(result)
-        messages.append(reply)
-        # A tool call must be followed by a tool result or the next request is rejected.
-        for call in reply.get("tool_calls", []):
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": "{}"})
-    await client.close()
+    try:
+        if not args.baseline:
+            warm = {"model": args.model, "max_tokens": 1,
+                    "messages": messages + [{"role": "user", "content": "Hello."}]}
+            if tools:
+                warm["tools"] = tools
+            await client.chat.completions.create(**warm)
+
+        for n in range(1, args.turns + 1):
+            if n > 1:
+                await asyncio.sleep(args.gap)
+            messages.append({"role": "user", "content": CALLER_LINES[(n - 1) % len(CALLER_LINES)]})
+            try:
+                result, reply = await run_turn(client, args.model, messages, tools, n)
+            except Exception as e:
+                print(f"turn {n} failed: {type(e).__name__}: {e}", file=sys.stderr)
+                results.append(TurnResult(n, None, None, None, "-"))
+                messages.pop()
+                continue
+            results.append(result)
+            messages.append(reply)
+            # A tool call must be followed by a tool result or the next request is rejected.
+            for call in reply.get("tool_calls", []):
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": "{}"})
+    finally:
+        await client.close()
     return results
+
+
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 def print_report(results: list[TurnResult]) -> None:
@@ -175,7 +188,10 @@ def main() -> None:
     p.add_argument("--turns", type=int, default=10)
     p.add_argument("--gap", type=float, default=6.0, help="seconds between turns")
     p.add_argument("--baseline", action="store_true", help="SDK defaults, no warm-up")
-    print_report(asyncio.run(run(p.parse_args())))
+    args = p.parse_args()
+    if not os.environ.get("RIPOSTE_API_KEY"):
+        sys.exit("RIPOSTE_API_KEY is not set")
+    print_report(asyncio.run(run(args)))
 
 
 if __name__ == "__main__":

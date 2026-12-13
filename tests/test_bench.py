@@ -33,3 +33,52 @@ def test_cache_hit_skips_unknown_and_empty():
 def test_protocols_deduped_sorted():
     turns = [_turn(1, 1, protocol="HTTP/2"), _turn(2, 1, protocol="HTTP/2"), _turn(3, 1, protocol="HTTP/1.1")]
     assert summarize(turns)["protocols"] == ["HTTP/1.1", "HTTP/2"]
+
+
+def test_tuned_path_against_fake_server(monkeypatch):
+    import argparse
+    import asyncio
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import ttft
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            base = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m"}
+            chunks = [
+                {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+                {**base, "choices": [{"index": 0, "delta": {"content": "Hi"}}]},
+                {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {**base, "choices": [], "usage": {
+                    "prompt_tokens": 1000, "completion_tokens": 1, "total_tokens": 1001,
+                    "prompt_tokens_details": {"cached_tokens": 800}}},
+            ]
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("RIPOSTE_API_KEY", "test")
+    args = argparse.Namespace(
+        base_url=f"http://127.0.0.1:{server.server_port}/v1", model="m", prompt=None,
+        tools=None, turns=2, gap=0.0, baseline=False,
+    )
+    try:
+        results = asyncio.run(ttft.run(args))
+    finally:
+        server.shutdown()
+    assert len(results) == 2
+    assert all(r.ttft_ms is not None and r.protocol for r in results)
+    assert all(r.prompt_tokens == 1000 and r.cached_tokens == 800 for r in results)
+    assert summarize(results)["cache_hit_pct"] == 80.0

@@ -10,8 +10,8 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "riposte"
-# Not a secret; replace with the id `wrangler d1 create` prints.
-database_id = "00000000-0000-0000-0000-000000000000"
+# Not a secret; self-hosters replace it with the id `wrangler d1 create` prints.
+database_id = "57f1d41d-a293-44e8-9698-7d7b7636dbb2"
 migrations_dir = "migrations"
 
 [[ratelimits]]

@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
-import { hashKey, lookupKey, parseBearer } from "../src/keys";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { clearKeyCache, hashKey, keyCache, lookupKey, parseBearer } from "../src/keys";
 
 const HEX48 = "0123456789abcdef".repeat(3);
 const KEY = `rpst_${HEX48}`;
@@ -38,6 +38,7 @@ describe("parseBearer", () => {
 describe("lookupKey", () => {
   beforeEach(async () => {
     await env.DB.prepare("DELETE FROM keys").run();
+    clearKeyCache();
   });
 
   async function insert(raw: string, id: string, revokedAt: string | null) {
@@ -60,5 +61,78 @@ describe("lookupKey", () => {
   it("returns null for a revoked key", async () => {
     await insert(KEY, "key_aaaaaaaaaaaa", "2026-12-13T01:00:00.000Z");
     expect(await lookupKey(env.DB, KEY)).toBeNull();
+  });
+
+  describe("cache", () => {
+    let t: number;
+    let queries: number;
+    let db: D1Database;
+    beforeEach(() => {
+      t = 1_000_000;
+      keyCache.now = () => t;
+      queries = 0;
+      db = {
+        prepare: (sql: string) => {
+          queries++;
+          return env.DB.prepare(sql);
+        },
+      } as unknown as D1Database;
+    });
+    afterEach(() => {
+      keyCache.now = () => Date.now();
+      keyCache.maxEntries = 10_000;
+    });
+
+    it("serves a repeat lookup within 60 s without D1, then re-reads", async () => {
+      await insert(KEY, "key_aaaaaaaaaaaa", null);
+      await lookupKey(db, KEY);
+      t += 59_000;
+      expect(await lookupKey(db, KEY)).toEqual({ id: "key_aaaaaaaaaaaa", name: "acme" });
+      expect(queries).toBe(1);
+      t += 2_000;
+      await lookupKey(db, KEY);
+      expect(queries).toBe(2);
+    });
+
+    it("applies a revocation once the cached entry expires", async () => {
+      await insert(KEY, "key_aaaaaaaaaaaa", null);
+      await lookupKey(db, KEY);
+      await env.DB.prepare("UPDATE keys SET revoked_at = ?").bind("2026-12-13T02:00:00.000Z").run();
+      expect(await lookupKey(db, KEY)).not.toBeNull();
+      t += 61_000;
+      expect(await lookupKey(db, KEY)).toBeNull();
+    });
+
+    it("caches unknown keys for 10 s", async () => {
+      expect(await lookupKey(db, KEY)).toBeNull();
+      await insert(KEY, "key_aaaaaaaaaaaa", null);
+      t += 9_000;
+      expect(await lookupKey(db, KEY)).toBeNull();
+      expect(queries).toBe(1);
+      t += 2_000;
+      expect(await lookupKey(db, KEY)).not.toBeNull();
+      expect(queries).toBe(2);
+    });
+
+    it("is keyed by hash, never the raw key", async () => {
+      await lookupKey(db, KEY);
+      expect([...keyCache.entries.keys()]).toEqual([await hashKey(KEY)]);
+    });
+
+    it("stays within maxEntries", async () => {
+      keyCache.maxEntries = 3;
+      for (let i = 0; i < 6; i++) await lookupKey(db, `rpst_${String(i).repeat(48)}`);
+      expect(keyCache.entries.size).toBe(3);
+    });
+
+    it("does not cache a D1 failure", async () => {
+      const broken = {
+        prepare: () => {
+          throw new Error("d1 down");
+        },
+      } as unknown as D1Database;
+      await expect(lookupKey(broken, KEY)).rejects.toThrow("d1 down");
+      expect(keyCache.entries.size).toBe(0);
+    });
   });
 });

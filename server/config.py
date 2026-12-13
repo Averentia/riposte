@@ -4,7 +4,7 @@ import json
 import os
 
 MODEL = "google/gemma-4-31B-it"
-SERVED_NAMES = ["gemma-4-31b", "google/gemma-4-31b-it"]
+SERVED_NAMES = ["gemma-4-31b", "google/gemma-4-31b-it", "google/gemma-4-31B-it"]
 PORT = 8000
 
 

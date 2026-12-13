@@ -5,7 +5,7 @@ behind an OpenAI-compatible API, tuned for the way voice agents call an LLM: lon
 shared prompts, streaming, short replies, and a tight time-to-first-token budget.
 
 - Endpoint: `https://inference.averentia.ai/v1`
-- Model: `gemma-4-31b` (alias `google/gemma-4-31b-it`)
+- Model: `gemma-4-31b` (aliases `google/gemma-4-31b-it`, `google/gemma-4-31B-it`)
 - API: `POST /v1/chat/completions` (streaming and tool calls), `GET /v1/models`
 - Speech models (STT and TTS) are on the roadmap.
 
@@ -30,7 +30,8 @@ for chunk in stream:
 ```
 
 The GPU scales to zero when idle, so the first request after about five idle minutes
-waits while it starts. See [docs/voice-agents.md](docs/voice-agents.md) before
+waits while it starts (do a warm-up with `client.with_options(timeout=310, max_retries=0)`,
+since the gateway holds that request silently for up to 300 s). See [docs/voice-agents.md](docs/voice-agents.md) before
 putting this behind a live call.
 
 ## LiveKit Agents
@@ -51,6 +52,7 @@ client = openai.AsyncOpenAI(  # one per process; pip install h2 for HTTP/2
         ),
         timeout=type(openai.DEFAULT_TIMEOUT)(60.0, connect=3.0),
     ),
+    max_retries=0,  # a retry would open a second gateway request; handle failures yourself
 )
 llm = lk_openai.LLM(
     model="gemma-4-31b",
@@ -87,7 +89,7 @@ modal deploy server/serve.py
 
 # 2. Create the database and apply the schema.
 cd gateway && npx -y npm@11 ci   # npm 10 (Node 22's default) crashes on this lockfile
-npx wrangler d1 create riposte           # copy database_id into wrangler.toml
+npx wrangler d1 create riposte           # copy database_id into wrangler.toml (not a secret)
 npx wrangler d1 migrations apply riposte --remote
 
 # 3. Give the gateway a Modal proxy token (see docs/operating.md for scoped workspaces).
@@ -95,9 +97,13 @@ modal workspace proxy-tokens create --name riposte-gateway --json
 npx wrangler secret put MODAL_KEY
 npx wrangler secret put MODAL_SECRET
 
-# 4. Set UPSTREAM_URL in gateway/wrangler.toml to the exact URL `modal deploy` printed
-#    (https://<workspace>--riposte-serve.<region>.modal.run), then deploy.
+# 4. Store the exact URL `modal deploy` printed
+#    (https://<workspace>--riposte-serve.<region>.modal.run) as a secret, then deploy.
+#    It contains your Modal workspace name, so it is not kept in wrangler.toml.
 #    A wrong URL surfaces as 503 upstream_unavailable and errors in `npx wrangler tail`.
+#    wrangler.toml sets no route: add your own (e.g. `npx wrangler deploy --route
+#    "api.example.com/*"`, or attach a custom domain in the dashboard), or use workers.dev.
+npx wrangler secret put UPSTREAM_URL
 npx wrangler deploy
 
 # 5. Issue a key.

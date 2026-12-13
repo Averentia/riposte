@@ -19,7 +19,9 @@ function emptyCounts(): UsageCounts {
 function applyUsage(counts: UsageCounts, usage: Record<string, unknown>): void {
   counts.promptTokens = num(usage.prompt_tokens);
   counts.completionTokens = num(usage.completion_tokens);
-  counts.cachedTokens = num(obj(usage.prompt_tokens_details)?.cached_tokens);
+  // vLLM omits prompt_tokens_details when nothing was cached.
+  const cached = num(obj(usage.prompt_tokens_details)?.cached_tokens);
+  counts.cachedTokens = cached ?? (counts.promptTokens !== null ? 0 : null);
 }
 
 export function usageFromJson(body: unknown): UsageCounts {

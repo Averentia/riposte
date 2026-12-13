@@ -180,6 +180,14 @@ describe("usageFromJson", () => {
     });
   });
 
+  it("records 0 cached tokens when vLLM omits prompt_tokens_details", () => {
+    const counts = usageFromJson({
+      model: "gemma-4-31b",
+      usage: { prompt_tokens: 10, completion_tokens: 3, prompt_tokens_details: null },
+    });
+    expect(counts).toMatchObject({ promptTokens: 10, cachedTokens: 0 });
+  });
+
   it("returns all nulls for {}", () => {
     expect(usageFromJson({})).toEqual({
       promptTokens: null,

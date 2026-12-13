@@ -14,15 +14,15 @@ from dataclasses import dataclass
 import openai
 
 CALLER_LINES = [
-    "Hi, I'd like to book a blood test for tomorrow morning.",
-    "It's for a full health checkup, fasting.",
-    "Can someone come to my home to collect the sample?",
-    "I'm in the south part of the city, near the main market.",
-    "What time slots do you have before ten?",
-    "Seven thirty works for me.",
-    "How much will that cost in total?",
-    "Do I need to bring anything or prepare in advance?",
-    "Can I get the report on WhatsApp?",
+    "Hi, I'd like to book an appointment for tomorrow morning.",
+    "It's for a first visit, so I'm not sure how long it takes.",
+    "Can someone call me back if the time changes?",
+    "I'm in the north part of town, close to the station.",
+    "What times do you have before ten?",
+    "Nine fifteen works for me.",
+    "Is there a fee for the appointment?",
+    "Do I need to bring anything with me?",
+    "Can you send me a confirmation by text message?",
     "Great, please confirm the booking. Thank you.",
 ]
 
@@ -39,9 +39,9 @@ class TurnResult:
 def summarize(turns: list[TurnResult]) -> dict:
     first = turns[0].ttft_ms if turns else None
     later = [t.ttft_ms for t in turns[1:] if t.ttft_ms is not None]
-    known = [t for t in turns if t.prompt_tokens is not None and t.cached_tokens is not None]
+    known = [t for t in turns if t.prompt_tokens is not None]
     prompt = sum(t.prompt_tokens for t in known)
-    cached = sum(t.cached_tokens for t in known)
+    cached = sum(t.cached_tokens or 0 for t in known)
     return {
         "first_turn_ms": first,
         "later_median_ms": statistics.median(later) if later else None,
@@ -52,15 +52,15 @@ def summarize(turns: list[TurnResult]) -> dict:
 
 def synthetic_prompt() -> str:
     parts = [
-        "You are a voice assistant for a diagnostics lab taking phone calls. Speak briefly, "
-        "in plain sentences, and never read out lists or markdown."
+        "You are a phone assistant for a customer support line that books appointments. "
+        "Speak briefly, in plain sentences, and never read out lists or markdown."
     ]
     for i in range(1, 51):
         parts.append(
             f"Rule {i}: when the caller raises topic {i}, confirm the details they gave, "
             f"ask at most one clarifying question, and keep the reply under two sentences. "
-            f"Policy note {i}: sample collection windows, fasting requirements and report "
-            f"turnaround for panel {i} follow the standard lab schedule."
+            f"Policy note {i}: opening hours, cancellation windows and confirmation "
+            f"messages for service {i} follow the standard schedule."
         )
     return "\n".join(parts)
 
@@ -76,7 +76,9 @@ def build_client(base_url: str, api_key: str, baseline: bool) -> openai.AsyncOpe
         limits=Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0),
         timeout=Timeout(60.0, connect=3.0),
     )
-    return openai.AsyncOpenAI(base_url=base_url, api_key=api_key, http_client=http_client)
+    return openai.AsyncOpenAI(
+        base_url=base_url, api_key=api_key, http_client=http_client, max_retries=0
+    )
 
 
 async def run_turn(
@@ -116,11 +118,13 @@ async def run_turn(
                     c["function"]["name"] += tc.function.name or ""
                     c["function"]["arguments"] += tc.function.arguments or ""
     details = getattr(usage, "prompt_tokens_details", None)
+    # vLLM omits prompt_tokens_details when nothing was cached.
+    cached = (getattr(details, "cached_tokens", None) or 0) if usage else None
     result = TurnResult(
         turn=turn,
         ttft_ms=ttft,
         prompt_tokens=usage.prompt_tokens if usage else None,
-        cached_tokens=getattr(details, "cached_tokens", None),
+        cached_tokens=cached,
         protocol=protocol,
     )
     reply: dict = {"role": "assistant", "content": "".join(text)}
@@ -141,7 +145,12 @@ async def run(args: argparse.Namespace) -> list[TurnResult]:
                     "messages": messages + [{"role": "user", "content": "Hello."}]}
             if tools:
                 warm["tools"] = tools
-            await client.chat.completions.create(**warm)
+            # The gateway holds a cold start silently for up to 300 s, and an SDK retry
+            # would open a second gateway request.
+            try:
+                await client.with_options(timeout=310, max_retries=0).chat.completions.create(**warm)
+            except Exception as e:
+                print(f"warm-up failed: {type(e).__name__}: {e}", file=sys.stderr)
 
         for n in range(1, args.turns + 1):
             if n > 1:
@@ -169,11 +178,15 @@ def _read(path: str) -> str:
         return f.read()
 
 
+def _num(value: int | None) -> str:
+    return "-" if value is None else str(value)
+
+
 def print_report(results: list[TurnResult]) -> None:
     print(f"{'turn':>4} {'ttft_ms':>9} {'prompt':>8} {'cached':>8}  protocol")
     for t in results:
         ttft = "-" if t.ttft_ms is None else f"{t.ttft_ms:.0f}"
-        print(f"{t.turn:>4} {ttft:>9} {t.prompt_tokens or '-':>8} {t.cached_tokens or '-':>8}  "
+        print(f"{t.turn:>4} {ttft:>9} {_num(t.prompt_tokens):>8} {_num(t.cached_tokens):>8}  "
               f"{t.protocol}")
     for key, value in summarize(results).items():
         print(f"{key}: {value}")

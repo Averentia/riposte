@@ -73,3 +73,11 @@ def test_create_prints_no_key_when_insert_returns_nothing(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli.main(["create", "--name", "Acme"])
     assert "rpst_" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "3651", "99999999999"])
+def test_usage_rejects_out_of_range_days(monkeypatch, days):
+    monkeypatch.setattr(cli.d1, "run", lambda sql, **k: pytest.fail("queried"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["usage", "--days", days])
+    assert "--days must be between 1 and 3650" in str(exc.value)

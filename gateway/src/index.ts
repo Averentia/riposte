@@ -11,7 +11,8 @@ export const clock = {
   },
 };
 
-const MODEL_ID = "gemma-4-31b";
+const MODEL_IDS = ["gemma-4-31b", "google/gemma-4-31b-it", "google/gemma-4-31B-it"];
+const MODELS_CREATED = 1_780_000_000;
 const COLD_START_DEADLINE_MS = 300_000;
 const COLD_START_RETRY_MS = 2_000;
 const COLD_START_MAX_RETRY_MS = 10_000;
@@ -195,7 +196,18 @@ async function chatCompletions(
     return new Response(tap.stream.readable, { status: upstream.status, headers });
   }
 
-  const text = await upstream.text();
+  let text: string;
+  try {
+    text = await upstream.text();
+  } catch (err) {
+    console.error("upstream body read failed", err);
+    if (request.signal.aborted) {
+      record(499, null);
+      return new Response(null, { status: 499 });
+    }
+    record(502, null);
+    return openAIError(502, "server_error", "upstream_error", "The model server returned an error.");
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -214,30 +226,48 @@ async function chatCompletions(
   return new Response(text, { status: upstream.status, headers });
 }
 
+async function handle(
+  request: Request,
+  env: Cloudflare.Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const arrival = clock.now();
+  const { pathname } = new URL(request.url);
+
+  if (request.method === "GET" && pathname === "/health") return Response.json({ ok: true });
+
+  const known =
+    (request.method === "GET" && pathname === "/v1/models") ||
+    (request.method === "POST" && pathname === PATH);
+  if (!known) return openAIError(404, "invalid_request_error", "not_found", "Not found.");
+
+  const token = parseBearer(request.headers.get("Authorization"));
+  const key = token ? await lookupKey(env.DB, token) : null;
+  if (!key) {
+    return openAIError(401, "invalid_request_error", "invalid_api_key", "Invalid API key.");
+  }
+
+  if (pathname === "/v1/models") {
+    return Response.json({
+      object: "list",
+      data: MODEL_IDS.map((id) => ({
+        id,
+        object: "model",
+        created: MODELS_CREATED,
+        owned_by: "riposte",
+      })),
+    });
+  }
+  return chatCompletions(request, env, ctx, arrival, key.id);
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const arrival = clock.now();
-    const { pathname } = new URL(request.url);
-
-    if (request.method === "GET" && pathname === "/health") return Response.json({ ok: true });
-
-    const known =
-      (request.method === "GET" && pathname === "/v1/models") ||
-      (request.method === "POST" && pathname === PATH);
-    if (!known) return openAIError(404, "invalid_request_error", "not_found", "Not found.");
-
-    const token = parseBearer(request.headers.get("Authorization"));
-    const key = token ? await lookupKey(env.DB, token) : null;
-    if (!key) {
-      return openAIError(401, "invalid_request_error", "invalid_api_key", "Invalid API key.");
+    try {
+      return await handle(request, env, ctx);
+    } catch (err) {
+      console.error("unhandled error", err);
+      return openAIError(500, "server_error", "internal_error", "Internal error");
     }
-
-    if (pathname === "/v1/models") {
-      return Response.json({
-        object: "list",
-        data: [{ id: MODEL_ID, object: "model", owned_by: "riposte" }],
-      });
-    }
-    return chatCompletions(request, env, ctx, arrival, key.id);
   },
 } satisfies ExportedHandler<Cloudflare.Env>;

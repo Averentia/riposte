@@ -10,6 +10,7 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            UPSTREAM_URL: "https://upstream.test",
             MODAL_KEY: "wk-test",
             MODAL_SECRET: "ws-test",
           },

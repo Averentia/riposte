@@ -3,14 +3,14 @@ main = "src/index.ts"
 compatibility_date = "2026-12-01"
 
 # Secrets, set with `wrangler secret put` and never in this file:
+#   UPSTREAM_URL (the URL `modal deploy` prints; it contains your Modal workspace name)
 #   MODAL_KEY, MODAL_SECRET (Modal proxy auth token for the upstream vLLM server)
-
-[vars]
-UPSTREAM_URL = "https://REPLACE-ME.modal.run"
+# No route or custom domain is set here; add your own at deploy time (see docs/operating.md).
 
 [[d1_databases]]
 binding = "DB"
 database_name = "riposte"
+# Not a secret; replace with the id `wrangler d1 create` prints.
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 

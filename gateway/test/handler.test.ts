@@ -2,7 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { clock } from "../src/index";
-import { hashKey } from "../src/keys";
+import { clearKeyCache, hashKey } from "../src/keys";
 
 const KEY = `rpst_${"0123456789abcdef".repeat(3)}`;
 const REVOKED = `rpst_${"fedcba9876543210".repeat(3)}`;
@@ -55,6 +55,7 @@ beforeEach(async () => {
     calls.push(c);
     return respond(c);
   });
+  clearKeyCache();
   await env.DB.prepare("DELETE FROM keys").run();
   await env.DB.prepare("DELETE FROM usage").run();
   const insert = env.DB.prepare(
@@ -86,14 +87,19 @@ describe("routes", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("lists the model for an authenticated caller without upstream", async () => {
+  it("lists every served model for an authenticated caller without upstream", async () => {
     const { res } = await call(
       new Request("https://gw.test/v1/models", { headers: { Authorization: `Bearer ${KEY}` } }),
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       object: "list",
-      data: [{ id: "gemma-4-31b", object: "model", owned_by: "riposte" }],
+      data: ["gemma-4-31b", "google/gemma-4-31b-it", "google/gemma-4-31B-it"].map((id) => ({
+        id,
+        object: "model",
+        created: expect.any(Number),
+        owned_by: "riposte",
+      })),
     });
     expect(calls).toHaveLength(0);
   });
@@ -235,6 +241,62 @@ describe("non-streaming", () => {
       completion_tokens: 3,
       ttft_ms: null,
     });
+  });
+});
+
+describe("failures", () => {
+  it("returns an OpenAI-shaped 500 when D1 throws", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const brokenDb = {
+      prepare: () => {
+        throw new Error("d1 down");
+      },
+    } as unknown as D1Database;
+    const res = await worker.fetch(
+      request(body) as Request<unknown, IncomingRequestCfProperties>,
+      { ...env, DB: brokenDb, RATE_LIMITER: allow } as Cloudflare.Env,
+      createExecutionContext(),
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({
+      error: { message: "Internal error", type: "server_error", code: "internal_error" },
+    });
+  });
+
+  it("records a 502 row when the upstream body cannot be read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    respond = () => {
+      const broken = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new Error("reset"));
+        },
+      });
+      return new Response(broken, { headers: { "content-type": "application/json" } });
+    };
+    const { res, done } = await call(request({ ...body, stream: false }));
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as any).error.code).toBe("upstream_error");
+    await done();
+    const rows = await usageRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ key_id: KEY_ID, status: 502 });
+  });
+
+  it("records a 499 row when the client left while the body was being read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const ac = new AbortController();
+    respond = () => {
+      const broken = new ReadableStream<Uint8Array>({
+        start(controller) {
+          ac.abort();
+          controller.error(new Error("aborted"));
+        },
+      });
+      return new Response(broken, { headers: { "content-type": "application/json" } });
+    };
+    const { done } = await call(request({ ...body, stream: false }, {}, ac.signal));
+    await done();
+    expect((await usageRows())[0].status).toBe(499);
   });
 });
 

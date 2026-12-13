@@ -26,6 +26,7 @@ app = modal.App("riposte")
     image=image,
     gpu="H100",
     scaledown_window=300,
+    max_containers=1,
     timeout=3600,
     **({"region": config.region()} if config.region() else {}),
     volumes={

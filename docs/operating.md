@@ -11,6 +11,10 @@ uv run python -m riposte_admin list
 uv run python -m riposte_admin revoke KEY_ID
 ```
 
+Each gateway instance caches key lookups, so a revocation takes up to 60 seconds to
+apply (an unknown key is remembered for 10 seconds, so a key you just created can take
+that long to start working on an instance that already rejected it).
+
 Keys look like `rpst_` followed by 48 hex characters. Only a hash is stored, so a
 lost key cannot be recovered: revoke it and create another.
 
@@ -20,8 +24,8 @@ lost key cannot be recovered: revoke it and create another.
 uv run python -m riposte_admin usage --days 7
 ```
 
-Reports requests, tokens, cached tokens and timings per key. The gateway stores counts
-and timings only, never prompt or completion text.
+Reports requests, tokens, cached tokens and timings per key (`--days` 1 to 3650). The
+gateway stores counts and timings only, never prompt or completion text.
 
 ## Always-on instead of scale-to-zero
 
@@ -35,6 +39,13 @@ modal deploy server/serve.py
 ```
 
 You pay for the GPU while it is up. Remove the argument to return to scale-to-zero.
+
+## GPU cap
+
+`max_containers=1` in `server/serve.py` limits the app to one GPU container; Modal
+queues requests beyond what it can serve. To allow more concurrent calls, raise it (and
+`min_containers` if you want them warm) and redeploy. Each extra container is another
+H100 billed while it runs, and each cold-starts independently.
 
 ## Pinning a region
 
@@ -75,8 +86,10 @@ modal workspace proxy-tokens allow <wk-id> main
 
 | Setting | Where | Notes |
 | --- | --- | --- |
-| `UPSTREAM_URL` | `gateway/wrangler.toml` `[vars]` | Copy the exact URL `modal deploy` prints (`https://<workspace>--riposte-serve.<region>.modal.run`); a wrong one gives 503 `upstream_unavailable` and errors in `npx wrangler tail` |
+| `UPSTREAM_URL` | Worker secret (`npx wrangler secret put UPSTREAM_URL`) | The exact URL `modal deploy` prints (`https://<workspace>--riposte-serve.<region>.modal.run`); it contains your workspace name, so it is not committed. A wrong one gives 503 `upstream_unavailable` and errors in `npx wrangler tail` |
 | `MODAL_KEY`, `MODAL_SECRET` | Worker secrets | Never commit them |
+| Route / custom domain | Your deploy, not the repo | `wrangler.toml` sets none. Pass `npx wrangler deploy --route "api.example.com/*"`, keep a gitignored local config, or attach a domain in the dashboard |
+| D1 `database_id` | `gateway/wrangler.toml` | Replace the placeholder with the id `wrangler d1 create` prints; it is an identifier, not a secret |
 | Rate limit | `gateway/wrangler.toml` `[[ratelimits]]` | 60 requests per 60 seconds per key |
 | Cold-start hold | `gateway/src/index.ts` | 5 minutes, then 503 `upstream_unavailable` |
 

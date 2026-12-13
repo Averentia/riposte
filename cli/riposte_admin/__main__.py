@@ -46,8 +46,8 @@ def _revoke(args: argparse.Namespace) -> None:
 
 
 def _usage(args: argparse.Namespace) -> None:
-    if args.days < 1:
-        sys.exit("--days must be at least 1")
+    if not 1 <= args.days <= 3650:
+        sys.exit("--days must be between 1 and 3650")
     since = (datetime.now(UTC) - timedelta(days=args.days - 1)).strftime("%Y-%m-%dT00:00:00.000Z")
     rows = d1.run(
         "SELECT k.id AS key_id, k.name AS name, substr(u.ts, 1, 10) AS day, "

@@ -13,7 +13,8 @@ def _after(args: list[str], flag: str) -> str:
 
 def test_vllm_args_pins_voice_defaults():
     args = config.vllm_args()
-    assert args[0] == "google/gemma-4-31B-it"
+    assert args[0] == "RedHatAI/gemma-4-31B-it-FP8-dynamic"
+    assert _after(args, "--revision") == config.MODEL_REVISION
     i = args.index("--served-model-name")
     assert args[i + 1 : i + 4] == [
         "gemma-4-31b",
@@ -43,6 +44,12 @@ def test_vllm_args_pins_voice_defaults():
     assert _after(args, "--host") == "0.0.0.0"
     assert _after(args, "--port") == "8000"
     assert "--quantization" not in args
+    assert json.loads(_after(args, "--speculative-config")) == {
+        "method": "mtp",
+        "model": "google/gemma-4-31B-it-assistant",
+        "revision": config.DRAFT_REVISION,
+        "num_speculative_tokens": 4,
+    }
 
 
 def test_max_model_len_override():
@@ -50,13 +57,35 @@ def test_max_model_len_override():
     assert _after(args, "--max-model-len") == "8192"
 
 
-def test_region_defaults_to_none(monkeypatch):
-    monkeypatch.delenv("RIPOSTE_REGION", raising=False)
-    assert config.region() is None
-    monkeypatch.setenv("RIPOSTE_REGION", "")
-    assert config.region() is None
-    monkeypatch.setenv("RIPOSTE_REGION", "us-east")
-    assert config.region() == "us-east"
+def test_default_region_keeps_the_original_app(monkeypatch):
+    for value in (None, ""):
+        if value is None:
+            monkeypatch.delenv("RIPOSTE_REGION", raising=False)
+        else:
+            monkeypatch.setenv("RIPOSTE_REGION", value)
+        assert config.region() == "us-east"
+        assert config.app_name() == "riposte"
+        assert config.routing_region() is None
+
+
+def test_regional_deploy_gets_its_own_app_and_ingress(monkeypatch):
+    monkeypatch.setenv("RIPOSTE_REGION", "ap-south")
+    assert config.region() == "ap-south"
+    assert config.app_name() == "riposte-ap-south"
+    assert config.routing_region() == "ap-south"
+
+
+def test_region_without_modal_ingress_routes_through_us_east(monkeypatch):
+    monkeypatch.setenv("RIPOSTE_REGION", "eu-north")
+    assert config.app_name() == "riposte-eu-north"
+    assert config.routing_region() is None
+
+
+def _literal(node: ast.expr) -> object:
+    try:
+        return ast.literal_eval(node)
+    except ValueError:
+        return None
 
 
 def _decorator_keywords(name: str) -> dict[str, object]:
@@ -64,13 +93,16 @@ def _decorator_keywords(name: str) -> dict[str, object]:
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "serve")
     for dec in fn.decorator_list:
         if isinstance(dec, ast.Call) and ast.unparse(dec.func).endswith(name):
-            return {k.arg: ast.literal_eval(k.value) for k in dec.keywords
-                    if k.arg and isinstance(k.value, ast.Constant)}
+            return {k.arg: _literal(k.value) for k in dec.keywords if k.arg}
     raise AssertionError(f"no @{name} decorator on serve()")
 
 
 def test_gpu_capped_at_one_container():
     assert _decorator_keywords("app.function")["max_containers"] == 1
+
+
+def test_gpu_prefers_h200_and_falls_back_to_h100():
+    assert _decorator_keywords("app.function")["gpu"] == ["H200", "H100"]
 
 
 def test_web_server_requires_proxy_auth():

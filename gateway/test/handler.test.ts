@@ -1,7 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import worker, { clock } from "../src/index";
+import worker, { clock, upstreamFor } from "../src/index";
 import { clearKeyCache, hashKey } from "../src/keys";
 
 const KEY = `rpst_${"0123456789abcdef".repeat(3)}`;
@@ -34,9 +34,9 @@ function request(body: unknown, headers: Record<string, string> = {}, signal?: A
   });
 }
 
-async function call(req: Request, limiter?: RateLimit) {
+async function call(req: Request, limiter?: RateLimit, extraEnv: Partial<Cloudflare.Env> = {}) {
   const ctx = createExecutionContext();
-  const res = await worker.fetch(req as Request<unknown, IncomingRequestCfProperties>, { ...env, RATE_LIMITER: limiter ?? allow } as Cloudflare.Env, ctx);
+  const res = await worker.fetch(req as Request<unknown, IncomingRequestCfProperties>, { ...env, RATE_LIMITER: limiter ?? allow, ...extraEnv } as Cloudflare.Env, ctx);
   return { res, done: () => waitOnExecutionContext(ctx) };
 }
 
@@ -113,6 +113,44 @@ describe("routes", () => {
     const { res } = await call(new Request("https://gw.test/v1/embeddings", { method: "POST" }));
     expect(res.status).toBe(404);
     expect(((await res.json()) as any).error.code).toBe("not_found");
+  });
+});
+
+describe("regional upstreams", () => {
+  const AP = "https://riposte-ap-south.test";
+  const regionalEnv = (raw: string | undefined) =>
+    ({ ...env, REGIONAL_UPSTREAMS: raw }) as Cloudflare.Env;
+
+  it("sends a caller to its continent's deployment", async () => {
+    const req = new Request("https://gw.test/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cf: { continent: "AS" },
+    });
+    const { res, done } = await call(req, undefined, { REGIONAL_UPSTREAMS: JSON.stringify({ AS: AP }) });
+    await res.text();
+    await done();
+    expect(calls.map((c) => c.url)).toEqual([`${AP}/v1/chat/completions`]);
+  });
+
+  it.each([
+    ["no map", undefined, "AS"],
+    ["no continent", JSON.stringify({ AS: AP }), undefined],
+    ["unmapped continent", JSON.stringify({ AS: AP }), "EU"],
+    ["invalid JSON", "{AS:", "AS"],
+    ["not an object", JSON.stringify([AP]), "AS"],
+    ["non-string URL", JSON.stringify({ AS: 42 }), "AS"],
+    ["empty URL", JSON.stringify({ AS: "" }), "AS"],
+  ])("falls back to UPSTREAM_URL with %s", (_n, raw, continent) => {
+    expect(upstreamFor(regionalEnv(raw), continent)).toBe(env.UPSTREAM_URL);
+  });
+
+  it("picks up a changed map without a restart", () => {
+    expect(upstreamFor(regionalEnv(JSON.stringify({ AS: AP })), "AS")).toBe(AP);
+    expect(upstreamFor(regionalEnv(JSON.stringify({ AS: "https://other.test" })), "AS")).toBe(
+      "https://other.test",
+    );
   });
 });
 

@@ -68,14 +68,16 @@ The full client setup (keepalive, warm-up, prompt layout) is in
 ## Architecture
 
 ```
-your agent --> Cloudflare Worker gateway --> vLLM on Modal (Gemma 4 31B, H100)
-               keys, rate limit, usage        scale to zero, proxy-auth only
+your agent --> Cloudflare Worker gateway --> vLLM on Modal (Gemma 4 31B FP8 + MTP, H200 or H100)
+               keys, rate limit, usage,       scale to zero, proxy-auth only,
+               regional routing               one app per region
 ```
 
 The gateway (`gateway/`) checks hashed API keys in D1, applies a 60 requests/min limit
 per key, records usage (counts and timings only, never prompt or completion text), and
 retries while the GPU cold-starts. The server (`server/`) is stock vLLM and accepts
-only the gateway's Modal proxy-auth credentials.
+only the gateway's Modal proxy-auth credentials. It serves Red Hat's FP8 build of Gemma 4
+31B with Google's multi-token-prediction assistant drafting four tokens ahead.
 
 ## Self-hosting
 

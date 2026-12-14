@@ -45,20 +45,42 @@ You pay for the GPU while it is up. Remove the argument to return to scale-to-ze
 `max_containers=1` in `server/serve.py` limits the app to one GPU container; Modal
 queues requests beyond what it can serve. To allow more concurrent calls, raise it (and
 `min_containers` if you want them warm) and redeploy. Each extra container is another
-H100 billed while it runs, and each cold-starts independently.
+GPU billed while it runs, and each cold-starts independently.
 
-## Pinning a region
+## Regions
 
-Set `RIPOSTE_REGION` when deploying to run the GPU in a given Modal region:
+The GPU runs in `us-east` by default, next to Modal's default ingress. Left unpinned, Modal
+places a container in any region (we saw eu-west, eu-south, us-central and us-west), and every
+request then pays the extra hop from the us-east ingress. Pinning costs a 1.75x multiplier on
+GPU time while a container runs (Modal's price for a narrow region).
+
+To serve callers far from us-east, deploy a regional copy. Each region is a separate app
+(`riposte-<region>`), because Modal fixes a Function's ingress region at its first deploy:
 
 ```bash
-RIPOSTE_REGION=us-east modal deploy server/serve.py
+RIPOSTE_REGION=ap-south modal deploy server/serve.py   # prints a *.ap-south.modal.run URL
 ```
 
-Pick a region close to your gateway users' voice infrastructure. Unset the variable for
-no preference.
+`ap-south`, `us-west` and `eu-west` get an ingress in the same region. Other Modal regions
+(for example `eu-north`) work too, but their traffic enters through us-east.
 
-Measured cold start (one H100, `us-east`, December 2026): about 8 minutes on the very first
+Then point the gateway at it. `REGIONAL_UPSTREAMS` maps the Cloudflare continent the request
+arrives from (`AF`, `AS`, `EU`, `NA`, `OC`, `SA`) to a deployment URL; continents not in the
+map use `UPSTREAM_URL`:
+
+```bash
+cd gateway
+echo '{"AS": "https://<workspace>--riposte-ap-south-serve.ap-south.modal.run"}' \
+  | npx wrangler secret put REGIONAL_UPSTREAMS
+```
+
+Each regional app scales to zero and cold-starts on its own, so the first call from a new
+continent after idle waits for its own container. Measured from India (warm HTTP/2 request
+to a CPU endpoint, December 2026): about 345 ms round trip to an unpinned container that
+landed in eu-west, 255 ms to one pinned in us-east, 75 ms to an ap-south container behind
+the ap-south ingress.
+
+Measured cold start (one H100, BF16 weights and vLLM 0.21, December 2026): about 8 minutes on the very first
 request, which downloads ~59 GB of weights into the `riposte-hf-cache` volume; about 3.5 minutes
 afterwards (container start, weight load from the volume, CUDA graph capture). Requests that
 wait longer than 150 s are answered by Modal with a `303` to a result URL, but the gateway
@@ -102,6 +124,7 @@ modal workspace proxy-tokens allow <wk-id> main
 
 | Setting | Where | Notes |
 | --- | --- | --- |
+| `REGIONAL_UPSTREAMS` | Optional Worker secret | JSON map from Cloudflare continent code to a regional deployment's URL (see Regions). Invalid JSON is logged and ignored |
 | `UPSTREAM_URL` | Worker secret (`npx wrangler secret put UPSTREAM_URL`) | The exact URL `modal deploy` prints (`https://<workspace>--riposte-serve.<region>.modal.run`); it contains your workspace name, so it is not committed. A wrong one gives 503 `upstream_unavailable` and errors in `npx wrangler tail` |
 | `MODAL_KEY`, `MODAL_SECRET` | Worker secrets | Never commit them |
 | Route / custom domain | Your deploy, not the repo | `wrangler.toml` sets none. Pass `npx wrangler deploy --route "api.example.com/*"`, keep a gitignored local config, or attach a domain in the dashboard |

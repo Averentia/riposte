@@ -1,6 +1,7 @@
 """Riposte inference server: stock vLLM OpenAI server for Gemma 4 31B on Modal.
 
-Deploy from the repo root with `modal deploy server/serve.py`.
+Deploy from the repo root with `modal deploy server/serve.py`; set RIPOSTE_REGION to deploy
+a regional copy as its own app (see docs/operating.md).
 """
 
 from __future__ import annotations
@@ -11,24 +12,27 @@ import modal
 
 import config
 
-VLLM_VERSION = "0.21.0"
+VLLM_VERSION = "0.35.0"
 
 image = (
     modal.Image.from_registry("nvidia/cuda:12.9.0-devel-ubuntu22.04", add_python="3.12")
-    .uv_pip_install(f"vllm=={VLLM_VERSION}", "transformers==5.8.1", "huggingface-hub")
+    .uv_pip_install(f"vllm=={VLLM_VERSION}", "transformers==5.25.1", "huggingface-hub")
     .add_local_python_source("config")
 )
 
-app = modal.App("riposte")
+app = modal.App(config.app_name())
 
 
 @app.function(
     image=image,
-    gpu="H100",
+    # H200 decodes ~25% faster here for ~15% more per hour; H100 keeps a pinned region
+    # schedulable when no H200 is free.
+    gpu=["H200", "H100"],
     scaledown_window=300,
     max_containers=1,
     timeout=3600,
-    **({"region": config.region()} if config.region() else {}),
+    region=config.region(),
+    **({"routing_region": config.routing_region()} if config.routing_region() else {}),
     volumes={
         "/root/.cache/huggingface": modal.Volume.from_name(
             "riposte-hf-cache", create_if_missing=True

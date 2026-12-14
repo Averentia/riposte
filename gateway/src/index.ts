@@ -34,11 +34,37 @@ async function parseBody(request: Request): Promise<Body | null> {
   return null;
 }
 
+let regional: { raw: string; byContinent: Record<string, unknown> } | null = null;
+
+// REGIONAL_UPSTREAMS (optional secret) maps Cloudflare continent codes to regional
+// deployments, e.g. {"AS": "https://<ws>--riposte-ap-south-serve.ap-south.modal.run"}.
+export function upstreamFor(env: Cloudflare.Env, continent: string | undefined): string {
+  const raw = env.REGIONAL_UPSTREAMS;
+  if (!raw || !continent) return env.UPSTREAM_URL;
+  if (regional?.raw !== raw) {
+    let byContinent: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        byContinent = parsed as Record<string, unknown>;
+      } else {
+        console.error("REGIONAL_UPSTREAMS must be a JSON object");
+      }
+    } catch {
+      console.error("REGIONAL_UPSTREAMS is not valid JSON");
+    }
+    regional = { raw, byContinent };
+  }
+  const url = regional.byContinent[continent];
+  return typeof url === "string" && url ? url : env.UPSTREAM_URL;
+}
+
 const FATAL_FETCH_ERROR = /too many subrequests|invalid url|failed to parse url|unsupported protocol/i;
 
 // Returns null once the cold-start deadline passes or the failure can never succeed.
 async function fetchUpstream(
   env: Cloudflare.Env,
+  upstreamUrl: string,
   payload: string,
   clientSignal: AbortSignal,
   arrival: number,
@@ -58,7 +84,7 @@ async function fetchUpstream(
     });
     let res: Response | null = null;
     try {
-      res = await fetch(`${env.UPSTREAM_URL}${PATH}`, {
+      res = await fetch(`${upstreamUrl}${PATH}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -170,7 +196,14 @@ async function chatCompletions(
 
   let upstream: Response | null;
   try {
-    upstream = await fetchUpstream(env, JSON.stringify(body), request.signal, arrival);
+    const continent = (request.cf as IncomingRequestCfProperties | undefined)?.continent;
+    upstream = await fetchUpstream(
+      env,
+      upstreamFor(env, continent),
+      JSON.stringify(body),
+      request.signal,
+      arrival,
+    );
   } catch (err) {
     // Client hung up before the upstream answered; 499 follows nginx's convention.
     if (request.signal.aborted) {

@@ -81,8 +81,8 @@ only the gateway's Modal proxy-auth credentials. It serves Red Hat's FP8 build o
 
 ## Self-hosting
 
-You need a Cloudflare account, a Modal account, and a Hugging Face token with access to
-`google/gemma-4-31B-it`. Run from the repo root.
+You need a Cloudflare account, a Modal account, and a Hugging Face token (the served
+checkpoints are ungated, but downloads are faster with one). Run from the repo root.
 
 ```bash
 # 1. Deploy the model server and note the URL it prints.

@@ -64,8 +64,17 @@ RIPOSTE_REGION=ap-south modal deploy server/serve.py   # prints a *.ap-south.mod
 `ap-south`, `us-west` and `eu-west` get an ingress in the same region. Other Modal regions
 (for example `eu-north`) work too, but their traffic enters through us-east.
 
+A plain `modal deploy server/serve.py` updates only the `riposte` app. Redeploy every regional
+app with its own `RIPOSTE_REGION` after a server change, or that region keeps the old model.
+(Before December 2026, `RIPOSTE_REGION` pinned the `riposte` app itself; it now always creates
+or updates `riposte-<region>`, and `riposte` stays in us-east.)
+
+A pinned region can be short of GPUs: an `ap-south` H100 took about 20 minutes to schedule on
+one try, far past the gateway's 5-minute cold-start hold. Check how quickly yours schedules
+before routing live traffic to a scale-to-zero regional app.
+
 Then point the gateway at it. `REGIONAL_UPSTREAMS` maps the Cloudflare continent the request
-arrives from (`AF`, `AS`, `EU`, `NA`, `OC`, `SA`) to a deployment URL; continents not in the
+arrives from (`AF`, `AN`, `AS`, `EU`, `NA`, `OC`, `SA`, or `T1` for Tor) to a deployment URL; continents not in the
 map use `UPSTREAM_URL`:
 
 ```bash
